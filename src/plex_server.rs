@@ -250,14 +250,25 @@ impl PlexServer {
             return;
         }
 
-        // Owner check for new sessions only; a tracked session that switched
+                // Owner check for new sessions only; a tracked session that switched
         // items (e.g. the next episode) was vetted when admitted
-        if !tracker.sessions.contains_key(&session_key)
-            && self.username.is_some()
-            && !self.is_own_session(uri, &playing.rating_key).await
-        {
-            return;
-        }
+        let player_info = if let Some(prev) = tracker.sessions.get(&session_key) {
+            Some(PlayerInfo {
+                product: prev.info.player.clone(),
+                title: prev.info.device.clone(),
+                platform: prev.info.platform.clone(),
+            })
+        } else if self.username.is_some() {
+            match self
+                .check_own_session(uri, &playing.rating_key, &session_key)
+                .await
+            {
+                Some(player) => player,
+                None => return,
+            }
+        } else {
+            None
+        };
 
         let offset = playing.view_offset.unwrap_or(0);
         let mut info = match self
@@ -274,6 +285,11 @@ impl PlexServer {
                 return;
             }
         };
+        if let Some(p) = player_info {
+            info.player = p.product.filter(|s| !s.trim().is_empty());
+            info.device = p.title.filter(|s| !s.trim().is_empty());
+            info.platform = p.platform.filter(|s| !s.trim().is_empty());
+        }
         info!("Now playing: {} ({:?})", info.title, info.state);
         enricher.enrich(&mut info).await;
 
@@ -290,26 +306,42 @@ impl PlexServer {
         ));
     }
 
-    async fn is_own_session(&self, uri: &str, rating_key: &str) -> bool {
+    async fn check_own_session(
+        &self,
+        uri: &str,
+        rating_key: &str,
+        session_key: &str,
+    ) -> Option<Option<PlayerInfo>> {
         let Some(username) = &self.username else {
-            return true;
+            return Some(None);
         };
 
-        let result: Result<bool, NetError> = async {
+        let result: Result<Option<Option<PlayerInfo>>, NetError> = async {
             let resp = self.get(format!("{}/status/sessions", uri)).send().await?;
 
             // 403 means shared user (not owner) - they only receive their own
             // session notifications
             if resp.status() == reqwest::StatusCode::FORBIDDEN {
-                return Ok(true);
+                return Ok(Some(None));
             }
 
             let sessions: Response<SessionMetadata> = resp.error_for_status()?.json().await?;
-                        Ok(sessions.media_container.metadata.iter().any(|m| {
-                m.rating_key.as_deref() == Some(rating_key)
-                    && m.user.as_ref().map(|u| &u.title) == Some(username)
-                    && !is_live_tv(m.live, m.key.as_deref(), &m.media)
-            }))
+            let matches: Vec<&SessionMetadata> = sessions
+                .media_container
+                .metadata
+                .iter()
+                .filter(|m| {
+                    m.rating_key.as_deref() == Some(rating_key)
+                        && m.user.as_ref().map(|u| &u.title) == Some(username)
+                        && !is_live_tv(m.live, m.key.as_deref(), &m.media)
+                })
+                .collect();
+            let chosen = matches
+                .iter()
+                .find(|m| m.session_key.as_deref() == Some(session_key))
+                .or_else(|| matches.first())
+                .copied();
+            Ok(chosen.map(|m| m.player.clone()))
         }
         .await;
 
@@ -320,7 +352,7 @@ impl PlexServer {
                     "Session ownership check on {} failed (session ignored): {}",
                     uri, e
                 );
-                false
+                None
             }
         }
     }
@@ -380,8 +412,17 @@ impl PlexServer {
             info.plex_slug = item.slug.filter(|s| !s.trim().is_empty());
         }
 
-        if info.media_type == MediaType::Episode {
+                if info.media_type == MediaType::Episode {
             info.genres = item.genres.into_iter().map(|g| g.tag).collect();
+            if info.studio.is_none() {
+                info.studio = item.studio.filter(|s| !s.trim().is_empty());
+            }
+            if info.content_rating.is_none() {
+                info.content_rating = item.content_rating.filter(|s| !s.trim().is_empty());
+            }
+            if info.rating.is_none() {
+                info.rating = item.audience_rating.or(item.rating);
+            }
         }
     }
 
@@ -414,6 +455,21 @@ impl PlexServer {
             meta.grandparent_title.clone()
         };
 
+                let director = {
+            let names: Vec<String> = meta
+                .directors
+                .into_iter()
+                .map(|d| d.tag)
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if names.is_empty() {
+                None
+            } else {
+                Some(names.join(", "))
+            }
+        };
+        let first_media = meta.media.first();
+
         Some(MediaInfo {
             title: meta.title,
             media_type,
@@ -425,6 +481,18 @@ impl PlexServer {
             album: meta.parent_title,
             year: meta.year,
             genres: meta.genres.into_iter().map(|g| g.tag).collect(),
+            director,
+            studio: meta.studio.filter(|s| !s.trim().is_empty()),
+            rating: meta.audience_rating.or(meta.rating),
+            content_rating: meta.content_rating.filter(|s| !s.trim().is_empty()),
+            resolution: first_media.and_then(|m| m.video_resolution.clone()),
+            video_codec: first_media.and_then(|m| m.video_codec.clone()),
+            audio_codec: first_media.and_then(|m| m.audio_codec.clone()),
+            audio_channels: first_media.and_then(|m| m.audio_channels),
+            bitrate: first_media.and_then(|m| m.bitrate),
+            player: None,
+            device: None,
+            platform: None,
             duration_ms: meta.duration.unwrap_or(0),
             view_offset_ms: view_offset,
             state,
@@ -486,8 +554,14 @@ fn de_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct MediaEntry {
     protocol: Option<String>,
+    video_resolution: Option<String>,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+    audio_channels: Option<u32>,
+    bitrate: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -538,13 +612,28 @@ struct Container<T> {
 struct SessionMetadata {
     #[serde(rename = "User")]
     user: Option<UserInfo>,
+    #[serde(rename = "Player")]
+    player: Option<PlayerInfo>,
     #[serde(rename = "ratingKey")]
     rating_key: Option<String>,
+    #[serde(
+        rename = "sessionKey",
+        default,
+        deserialize_with = "de_opt_string_or_num"
+    )]
+    session_key: Option<String>,
     #[serde(default, deserialize_with = "de_bool")]
     live: bool,
     key: Option<String>,
     #[serde(rename = "Media", default)]
     media: Vec<MediaEntry>,
+}
+
+#[derive(Deserialize, Clone)]
+struct PlayerInfo {
+    product: Option<String>,
+    title: Option<String>,
+    platform: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -586,8 +675,14 @@ struct ItemMetadata {
         grandparent_key: Option<String>,
     parent_key: Option<String>,
         key: Option<String>,
-    slug: Option<String>,
+        slug: Option<String>,
     grandparent_slug: Option<String>,
+    #[serde(rename = "Director", default)]
+    directors: Vec<GenreTag>,
+    studio: Option<String>,
+    content_rating: Option<String>,
+    rating: Option<f64>,
+    audience_rating: Option<f64>,
 }
 
 #[cfg(test)]
