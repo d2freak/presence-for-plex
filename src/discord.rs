@@ -5,6 +5,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::config::StatusDisplay;
 use crate::media::PlaybackState;
 use crate::presence::{ActivityType, Presence};
 
@@ -161,9 +162,10 @@ fn secs(ms: u64) -> i64 {
 }
 
 fn build_activity(p: &Presence, now: i64) -> activity::Activity<'_> {
-    let display = match p.activity_type {
-        ActivityType::Listening => activity::StatusDisplayType::State,
-        ActivityType::Watching => activity::StatusDisplayType::Details,
+        let display = match p.status_display {
+        StatusDisplay::Name => activity::StatusDisplayType::Name,
+        StatusDisplay::State => activity::StatusDisplayType::State,
+        StatusDisplay::Details => activity::StatusDisplayType::Details,
     };
     let activity_type = match p.activity_type {
         ActivityType::Listening => activity::ActivityType::Listening,
@@ -236,7 +238,8 @@ mod tests {
             progress_ms: 90_000,
             duration_ms: 600_000,
             show_timestamps: true,
-            activity_type: ActivityType::Watching,
+                        activity_type: ActivityType::Watching,
+            status_display: StatusDisplay::Details,
             playback_state: PlaybackState::Playing,
             buttons: Vec::new(),
         }
@@ -294,10 +297,11 @@ mod tests {
         assert_eq!(v["buttons"][0]["label"], "B1");
     }
 
-    #[test]
-    fn listening_uses_listening_type_and_state_display() {
+        #[test]
+    fn listening_uses_listening_type_and_configured_display() {
         let mut p = presence();
         p.activity_type = ActivityType::Listening;
+        p.status_display = StatusDisplay::State;
         let v = to_json(&p, 0);
         assert_eq!(v["type"], 2);
         assert_eq!(v["status_display_type"], 1);
