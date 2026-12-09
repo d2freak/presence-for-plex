@@ -130,14 +130,7 @@ impl MetadataEnricher {
                 self.try_musicbrainz(info, &key).await;
             }
             Lookup::Absent => self.try_tmdb(info, &key).await,
-        }
-
-        // Plex's "Animation" genre covers Western cartoons too; only the
-        // explicit Anime tag counts
-        let has_anime_genre = info.genres.iter().any(|g| g.eq_ignore_ascii_case("anime"));
-        if has_anime_genre && info.media_type != MediaType::Track {
-            self.fetch_mal_id(info).await;
-        }
+               }
     }
 
         async fn try_tmdb(&self, info: &mut MediaInfo, key: &str) {
