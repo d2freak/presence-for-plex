@@ -376,6 +376,10 @@ impl PlexServer {
             }
         }
 
+                if info.media_type != MediaType::Track && info.plex_slug.is_none() {
+            info.plex_slug = item.slug.filter(|s| !s.trim().is_empty());
+        }
+
         if info.media_type == MediaType::Episode {
             info.genres = item.genres.into_iter().map(|g| g.tag).collect();
         }
@@ -427,7 +431,12 @@ impl PlexServer {
             imdb_id,
             tmdb_id,
                        mal_id: None,
-            mbid: None,
+                        mbid: None,
+            plex_slug: match media_type {
+                MediaType::Movie => meta.slug.filter(|s| !s.trim().is_empty()),
+                MediaType::Episode => meta.grandparent_slug.filter(|s| !s.trim().is_empty()),
+                MediaType::Track => None,
+            },
             art_url: None,
             rating_key: Some(rating_key.to_string()),
             grandparent_key: meta.grandparent_key,
@@ -576,7 +585,9 @@ struct ItemMetadata {
     live: bool,
         grandparent_key: Option<String>,
     parent_key: Option<String>,
-    key: Option<String>,
+        key: Option<String>,
+    slug: Option<String>,
+    grandparent_slug: Option<String>,
 }
 
 #[cfg(test)]
