@@ -256,8 +256,11 @@ impl MetadataEnricher {
         Ok(data.releases.first().map(|rel| rel.id.clone()))
     }
 
-    async fn try_musicbrainz(&self, info: &mut MediaInfo, key: &str) {
-        let (Some(artist), Some(album)) = (&info.artist, &info.album) else {
+        async fn try_musicbrainz(&self, info: &mut MediaInfo, key: &str) {
+        let (Some(artist), Some(album)) = (
+            info.album_artist.as_deref().or(info.artist.as_deref()),
+            info.album.as_deref(),
+        ) else {
             self.art_cache.record_miss(key);
             return;
         };
@@ -304,7 +307,10 @@ fn cache_key(info: &MediaInfo) -> String {
     match info.media_type {
         MediaType::Track => format!(
             "mb:{}:{}",
-            info.artist.as_deref().unwrap_or(""),
+            info.album_artist
+                .as_deref()
+                .or(info.artist.as_deref())
+                .unwrap_or(""),
             info.album.as_deref().unwrap_or("")
         ),
         MediaType::Episode => match &info.tmdb_id {
