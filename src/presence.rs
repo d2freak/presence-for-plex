@@ -136,18 +136,19 @@ pub fn build_presence(info: &MediaInfo, config: &Config) -> Presence {
     let tpl = config.templates(info.media_type);
 
     let mut buttons = Vec::new();
-    if config.show_buttons {
-        if let Some(ref id) = info.mal_id {
-            buttons.push(Button {
-                label: "View on MyAnimeList".into(),
-                url: format!("https://myanimelist.net/anime/{}", id),
-            });
-        }
-        if let Some(ref id) = info.imdb_id {
-            buttons.push(Button {
-                label: "View on IMDb".into(),
-                url: format!("https://www.imdb.com/title/{}", id),
-            });
+        if config.show_buttons {
+        if let Some(ref slug) = info.plex_slug {
+            let kind = match info.media_type {
+                MediaType::Movie => Some("movie"),
+                MediaType::Episode => Some("show"),
+                MediaType::Track => None,
+            };
+            if let Some(kind) = kind {
+                buttons.push(Button {
+                    label: "View on Plex".into(),
+                    url: format!("https://watch.plex.tv/{}/{}", kind, slug),
+                });
+            }
         }
     }
 
@@ -298,21 +299,19 @@ mod tests {
         assert_eq!(format_template("oops {title", &info), "oops {title");
     }
 
-    #[test]
-    fn build_presence_orders_buttons() {
+        #[test]
+    fn build_presence_adds_plex_button() {
         let mut info = episode_info();
-        info.mal_id = Some("100".into());
-        info.imdb_id = Some("tt1".into());
+        info.plex_slug = Some("the-show".into());
         let p = build_presence(&info, &Config::default());
-        assert_eq!(p.buttons.len(), 2);
-        assert!(p.buttons[0].url.contains("myanimelist.net/anime/100"));
-        assert!(p.buttons[1].url.contains("imdb.com/title/tt1"));
+        assert_eq!(p.buttons.len(), 1);
+        assert_eq!(p.buttons[0].url, "https://watch.plex.tv/show/the-show");
     }
 
     #[test]
     fn build_presence_respects_show_buttons_toggle() {
         let mut info = episode_info();
-        info.imdb_id = Some("tt1".into());
+        info.plex_slug = Some("the-show".into());
         let config = Config {
             show_buttons: false,
             ..Config::default()
