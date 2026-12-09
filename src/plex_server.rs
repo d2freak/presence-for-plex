@@ -377,15 +377,25 @@ impl PlexServer {
             _ => return None,
         };
 
-        let (imdb_id, tmdb_id) = external_ids(&meta.guids);
+                let (imdb_id, tmdb_id) = external_ids(&meta.guids);
+
+        let album_artist = meta.grandparent_title.clone();
+        let artist = if media_type == MediaType::Track {
+            meta.original_title
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| meta.grandparent_title.clone())
+        } else {
+            meta.grandparent_title.clone()
+        };
 
         Some(MediaInfo {
             title: meta.title,
             media_type,
-            show_name: meta.grandparent_title.clone(),
+            show_name: meta.grandparent_title,
             season: meta.parent_index,
             episode: meta.index,
-            artist: meta.grandparent_title,
+            artist,
+            album_artist,
             album: meta.parent_title,
             year: meta.year,
             genres: meta.genres.into_iter().map(|g| g.tag).collect(),
@@ -492,7 +502,8 @@ struct ItemMetadata {
     #[serde(rename = "type")]
     media_type: String,
     duration: Option<u64>,
-    year: Option<u32>,
+        year: Option<u32>,
+    original_title: Option<String>,
     grandparent_title: Option<String>,
     parent_index: Option<u32>,
     index: Option<u32>,
