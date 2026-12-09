@@ -218,12 +218,21 @@ impl PlexServer {
             return;
         }
 
-        let state = match playing.state.as_str() {
+                let state = match playing.state.as_str() {
             "playing" => PlaybackState::Playing,
             "paused" => PlaybackState::Paused,
             "buffering" => PlaybackState::Buffering,
             _ => return,
         };
+
+        if playing
+            .key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("/livetv") || k.contains("epg"))
+        {
+            debug!("Ignoring Live TV notification: {:?}", playing.key);
+            return;
+        }
 
         if let Some(t) = tracker.sessions.get_mut(&session_key)
             && t.info.rating_key.as_deref() == Some(playing.rating_key.as_str())
@@ -296,9 +305,10 @@ impl PlexServer {
             }
 
             let sessions: Response<SessionMetadata> = resp.error_for_status()?.json().await?;
-            Ok(sessions.media_container.metadata.iter().any(|m| {
+                        Ok(sessions.media_container.metadata.iter().any(|m| {
                 m.rating_key.as_deref() == Some(rating_key)
                     && m.user.as_ref().map(|u| &u.title) == Some(username)
+                    && !is_live_tv(m.live, m.key.as_deref(), &m.media)
             }))
         }
         .await;
@@ -364,12 +374,17 @@ impl PlexServer {
         }
     }
 
-    fn parse_metadata(
+        fn parse_metadata(
         meta: ItemMetadata,
         rating_key: &str,
         state: PlaybackState,
         view_offset: u64,
     ) -> Option<MediaInfo> {
+        if is_live_tv(meta.live, meta.key.as_deref(), &meta.media) {
+            debug!("Ignoring Live TV item: {}", meta.title);
+            return None;
+        }
+
         let media_type = match meta.media_type.as_str() {
             "movie" => MediaType::Movie,
             "episode" => MediaType::Episode,
@@ -429,11 +444,40 @@ struct SseNotification {
     play_session_state: Option<PlaySessionState>,
 }
 
+fn is_live_tv(live: bool, key: Option<&str>, media: &[MediaEntry]) -> bool {
+    live || key.is_some_and(|k| k.starts_with("/livetv") || k.contains("epg"))
+        || media
+            .iter()
+            .any(|m| m.protocol.as_deref() == Some("livetv"))
+}
+
+fn de_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum V {
+        B(bool),
+        N(i64),
+        S(String),
+    }
+    Ok(match Option::<V>::deserialize(d)? {
+        Some(V::B(b)) => b,
+        Some(V::N(n)) => n != 0,
+        Some(V::S(s)) => s == "1" || s.eq_ignore_ascii_case("true"),
+        None => false,
+    })
+}
+
+#[derive(Deserialize)]
+struct MediaEntry {
+    protocol: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct PlaySessionState {
     state: String,
     #[serde(rename = "ratingKey")]
     rating_key: String,
+    key: Option<String>,
     #[serde(rename = "viewOffset")]
     view_offset: Option<u64>,
     #[serde(
@@ -478,6 +522,11 @@ struct SessionMetadata {
     user: Option<UserInfo>,
     #[serde(rename = "ratingKey")]
     rating_key: Option<String>,
+    #[serde(default, deserialize_with = "de_bool")]
+    live: bool,
+    key: Option<String>,
+    #[serde(rename = "Media", default)]
+    media: Vec<MediaEntry>,
 }
 
 #[derive(Deserialize)]
@@ -510,8 +559,12 @@ struct ItemMetadata {
     parent_title: Option<String>,
     #[serde(rename = "Guid", default)]
     guids: Vec<GuidTag>,
-    #[serde(rename = "Genre", default)]
+        #[serde(rename = "Genre", default)]
     genres: Vec<GenreTag>,
+    #[serde(rename = "Media", default)]
+    media: Vec<MediaEntry>,
+    #[serde(default, deserialize_with = "de_bool")]
+    live: bool,
     grandparent_key: Option<String>,
     key: Option<String>,
 }
