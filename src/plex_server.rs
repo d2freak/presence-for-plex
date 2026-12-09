@@ -344,15 +344,17 @@ impl PlexServer {
         Ok(Some(info))
     }
 
-    async fn enrich_external_ids(&self, uri: &str, info: &mut MediaInfo) {
+        async fn enrich_external_ids(&self, uri: &str, info: &mut MediaInfo) {
         let key = match info.media_type {
             MediaType::Episode => info.grandparent_key.as_deref(),
             MediaType::Movie => info.key.as_deref(),
-            _ => None,
+            MediaType::Track => info.parent_key.as_deref(),
         };
         let Some(key) = key else { return };
 
-        let item = match self.fetch_first_item(format!("{}{}", uri, key)).await {
+        let sep = if key.contains('?') { '&' } else { '?' };
+        let url = format!("{}{}{}includeGuids=1", uri, key, sep);
+        let item = match self.fetch_first_item(url).await {
             Ok(Some(item)) => item,
             Ok(None) => return,
             Err(e) => {
@@ -361,12 +363,17 @@ impl PlexServer {
             }
         };
 
-        let (imdb, tmdb) = external_ids(&item.guids);
+        let (imdb, tmdb, mbid) = external_ids(&item.guids);
         if let Some(id) = imdb {
             info.imdb_id = Some(id);
         }
         if let Some(id) = tmdb {
             info.tmdb_id = Some(id);
+        }
+        if info.media_type == MediaType::Track {
+            if let Some(id) = mbid {
+                info.mbid = Some(id);
+            }
         }
 
         if info.media_type == MediaType::Episode {
@@ -392,7 +399,7 @@ impl PlexServer {
             _ => return None,
         };
 
-                let (imdb_id, tmdb_id) = external_ids(&meta.guids);
+                        let (imdb_id, tmdb_id, _) = external_ids(&meta.guids);
 
         let album_artist = meta.grandparent_title.clone();
         let artist = if media_type == MediaType::Track {
@@ -419,23 +426,25 @@ impl PlexServer {
             state,
             imdb_id,
             tmdb_id,
-            mal_id: None,
+                       mal_id: None,
+            mbid: None,
             art_url: None,
             rating_key: Some(rating_key.to_string()),
             grandparent_key: meta.grandparent_key,
+            parent_key: meta.parent_key,
             key: meta.key,
         })
     }
 }
 
-fn external_ids(guids: &[GuidTag]) -> (Option<String>, Option<String>) {
+fn external_ids(guids: &[GuidTag]) -> (Option<String>, Option<String>, Option<String>) {
     let find = |scheme: &str| {
         guids
             .iter()
             .find_map(|g| g.id.strip_prefix(scheme))
             .map(String::from)
     };
-    (find("imdb://"), find("tmdb://"))
+    (find("imdb://"), find("tmdb://"), find("mbid://"))
 }
 
 #[derive(Deserialize)]
@@ -565,7 +574,8 @@ struct ItemMetadata {
     media: Vec<MediaEntry>,
     #[serde(default, deserialize_with = "de_bool")]
     live: bool,
-    grandparent_key: Option<String>,
+        grandparent_key: Option<String>,
+    parent_key: Option<String>,
     key: Option<String>,
 }
 
