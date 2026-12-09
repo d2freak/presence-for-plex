@@ -38,15 +38,27 @@ pub struct Config {
     pub movie_details: String,
     pub movie_state: String,
     pub movie_image_text: String,
-    pub music_details: String,
+        pub music_details: String,
     pub music_state: String,
     pub music_image_text: String,
+    pub tv_display: StatusDisplay,
+    pub movie_display: StatusDisplay,
+    pub music_display: StatusDisplay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusDisplay {
+    Name,
+    State,
+    Details,
 }
 
 pub struct Templates<'a> {
     pub details: &'a str,
     pub state: &'a str,
     pub image_text: &'a str,
+    pub display: StatusDisplay,
 }
 
 impl Default for Config {
@@ -69,9 +81,12 @@ impl Default for Config {
             movie_details: "{title} ({year})".to_string(),
             movie_state: "{genres}".to_string(),
             movie_image_text: "{title}".to_string(),
-            music_details: "{title}".to_string(),
+                        music_details: "{title}".to_string(),
             music_state: "{artist}".to_string(),
             music_image_text: "{album}".to_string(),
+            tv_display: StatusDisplay::Details,
+            movie_display: StatusDisplay::Details,
+            music_display: StatusDisplay::State,
         }
     }
 }
@@ -134,26 +149,28 @@ impl Config {
         }
     }
 
-    pub fn templates(&self, media: MediaType) -> Templates<'_> {
+        pub fn templates(&self, media: MediaType) -> Templates<'_> {
         match media {
             MediaType::Episode => Templates {
                 details: &self.tv_details,
                 state: &self.tv_state,
                 image_text: &self.tv_image_text,
+                display: self.tv_display,
             },
             MediaType::Movie => Templates {
                 details: &self.movie_details,
                 state: &self.movie_state,
                 image_text: &self.movie_image_text,
+                display: self.movie_display,
             },
             MediaType::Track => Templates {
                 details: &self.music_details,
                 state: &self.music_state,
                 image_text: &self.music_image_text,
+                display: self.music_display,
             },
         }
     }
-
     /// A fresh identifier is saved immediately so pin auth and API calls
     /// agree on it across restarts.
     pub fn ensure_client_identifier(&mut self) -> String {
