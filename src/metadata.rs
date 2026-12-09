@@ -21,7 +21,7 @@ const MUSICBRAINZ_USER_AGENT: &str = concat!(
 );
 const DEFAULT_TMDB_TOKEN: &str = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiIzNmMxOTI3ZjllMTlkMzUxZWFmMjAxNGViN2JmYjNkZiIsIm5iZiI6MTc0NTQzMTA3NC4yMjcsInN1YiI6IjY4MDkyYTIyNmUxYTc2OWU4MWVmMGJhOSIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.Td6eAbW7SgQOMmQpRDwVM-_3KIMybGRqWNK8Yqw1Zzs";
 const CACHE_TTL: Duration = Duration::from_secs(28800);
-const CACHE_CLEANUP_THRESHOLD: usize = 100;
+const CACHE_CLEANUP_THRESHOLD: usize = 1000;
 
 struct CacheEntry {
     value: Option<String>,
@@ -140,33 +140,18 @@ impl MetadataEnricher {
         }
     }
 
-    async fn try_tmdb(&self, info: &mut MediaInfo, key: &str) {
+        async fn try_tmdb(&self, info: &mut MediaInfo, key: &str) {
         let Some(ref tmdb_id) = info.tmdb_id else {
             return;
         };
 
-        let result = match info.media_type {
-            MediaType::Movie => {
-                self.fetch_tmdb_images(&format!("/movie/{}/images", tmdb_id))
-                    .await
-            }
-            MediaType::Episode => {
-                let season = info.season.unwrap_or(1);
-                match self
-                    .fetch_tmdb_images(&format!("/tv/{}/season/{}/images", tmdb_id, season))
-                    .await
-                {
-                    Ok(None) => {
-                        self.fetch_tmdb_images(&format!("/tv/{}/images", tmdb_id))
-                            .await
-                    }
-                    season_art => season_art,
-                }
-            }
+        let path = match info.media_type {
+            MediaType::Movie => format!("/movie/{}?append_to_response=images", tmdb_id),
+            MediaType::Episode => format!("/tv/{}?append_to_response=images", tmdb_id),
             MediaType::Track => return,
         };
 
-        match result {
+        match self.fetch_tmdb_poster(&path).await {
             Ok(result) => {
                 self.art_cache.insert(key, result.clone());
                 if let Some(url) = result {
@@ -178,7 +163,7 @@ impl MetadataEnricher {
         }
     }
 
-    async fn fetch_tmdb_images(&self, path: &str) -> Result<Option<String>, NetError> {
+    async fn fetch_tmdb_poster(&self, path: &str) -> Result<Option<String>, NetError> {
         let resp = self
             .client
             .get(format!("{}{}", TMDB_API, path))
@@ -188,12 +173,17 @@ impl MetadataEnricher {
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let images: TmdbImages = resp.error_for_status()?.json().await?;
-        Ok(images
-            .posters
-            .first()
-            .or(images.backdrops.first())
-            .map(|i| format!("{}{}", TMDB_IMAGE_BASE, i.file_path)))
+        let details: TmdbDetails = resp.error_for_status()?.json().await?;
+        let mut langs = vec!["sv", "en"];
+        if let Some(orig) = details.original_language.as_deref() {
+            if !orig.is_empty() && !langs.contains(&orig) {
+                langs.push(orig);
+            }
+        }
+        let poster = langs
+            .into_iter()
+            .find_map(|lang| best_poster_for_lang(&details.images.posters, lang));
+        Ok(poster.map(|file_path| format!("{}{}", TMDB_IMAGE_BASE, file_path)))
     }
 
     async fn fetch_mal_id(&self, info: &mut MediaInfo) {
@@ -232,93 +222,129 @@ impl MetadataEnricher {
         Ok(data.data.first().map(|a| a.mal_id.to_string()))
     }
 
-    async fn search_musicbrainz(
-        &self,
-        artist: &str,
-        album: &str,
-    ) -> Result<Option<String>, NetError> {
-        let query = format!(
-            "artist:\"{}\" AND release:\"{}\"",
-            artist.replace('"', ""),
-            album.replace('"', "")
-        );
+        async fn check_cover_art(&self, url: &str) -> Result<bool, NetError> {
         let resp = self
             .client
-            .get(format!(
-                "{}/release?query={}&fmt=json&limit=1",
-                MUSICBRAINZ_API,
-                utf8_percent_encode(&query, NON_ALPHANUMERIC)
-            ))
+            .head(url)
             .header("User-Agent", MUSICBRAINZ_USER_AGENT)
             .send()
             .await?;
-        let data: MbSearch = resp.error_for_status()?.json().await?;
-        Ok(data.releases.first().map(|rel| rel.id.clone()))
+        if resp.status().is_success() || resp.status().is_redirection() {
+            return Ok(true);
+        }
+        if resp.status() == reqwest::StatusCode::NOT_FOUND
+            || resp.status() == reqwest::StatusCode::BAD_REQUEST
+        {
+            return Ok(false);
+        }
+        resp.error_for_status()?;
+        Ok(false)
     }
 
-        async fn try_musicbrainz(&self, info: &mut MediaInfo, key: &str) {
-        let (Some(artist), Some(album)) = (
-            info.album_artist.as_deref().or(info.artist.as_deref()),
-            info.album.as_deref(),
-        ) else {
-            self.art_cache.record_miss(key);
+    async fn fetch_release_group_id(&self, mbid: &str) -> Result<Option<String>, NetError> {
+        let url = format!(
+            "{}/release/{}?inc=release-groups&fmt=json",
+            MUSICBRAINZ_API, mbid
+        );
+        let resp = self
+            .client
+            .get(url)
+            .header("User-Agent", MUSICBRAINZ_USER_AGENT)
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND
+            || resp.status() == reqwest::StatusCode::BAD_REQUEST
+        {
+            return Ok(None);
+        }
+        let data: MbReleaseLookup = resp.error_for_status()?.json().await?;
+        Ok(data.release_group.map(|rg| rg.id))
+    }
+
+    async fn try_musicbrainz(&self, info: &mut MediaInfo, key: &str) {
+        let Some(mbid) = info.mbid.as_deref() else {
             return;
         };
 
-        let mbid = match self.search_musicbrainz(artist, album).await {
-            Ok(Some(mbid)) => mbid,
-            Ok(None) => {
-                self.art_cache.record_miss(key);
+        let release_cover = format!("{}/release/{}/front-250", COVERART_API, mbid);
+        match self.check_cover_art(&release_cover).await {
+            Ok(true) => {
+                self.art_cache.insert(key, Some(release_cover.clone()));
+                info!("MusicBrainz artwork: {}", release_cover);
+                info.art_url = Some(release_cover);
                 return;
             }
+            Ok(false) => {}
             Err(e) => {
-                warn!("MusicBrainz search failed for {} (not cached): {}", key, e);
+                warn!("Cover art check failed for {} (not cached): {}", key, e);
+                return;
+            }
+        }
+
+        let rg_id = match self.fetch_release_group_id(mbid).await {
+            Ok(Some(id)) => id,
+            Ok(None) => mbid.to_string(),
+            Err(e) => {
+                warn!(
+                    "MusicBrainz release lookup failed for {} (not cached): {}",
+                    key, e
+                );
                 return;
             }
         };
-        let cover_url = format!("{}/release/{}/front", COVERART_API, mbid);
 
-        match self
-            .client
-            .head(&cover_url)
-            .header("User-Agent", MUSICBRAINZ_USER_AGENT)
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() || r.status().is_redirection() => {
-                self.art_cache.insert(key, Some(cover_url.clone()));
-                info!("MusicBrainz artwork: {}", cover_url);
-                info.art_url = Some(cover_url);
+        let rg_cover = format!("{}/release-group/{}/front-250", COVERART_API, rg_id);
+        match self.check_cover_art(&rg_cover).await {
+            Ok(true) => {
+                self.art_cache.insert(key, Some(rg_cover.clone()));
+                info!("MusicBrainz artwork: {}", rg_cover);
+                info.art_url = Some(rg_cover);
             }
-            Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
+            Ok(false) => {
                 self.art_cache.record_miss(key);
             }
-            Ok(r) => warn!(
-                "Cover art check for {} got {} (not cached)",
-                key,
-                r.status()
-            ),
-            Err(e) => warn!("Cover art check failed for {} (not cached): {}", key, e),
+            Err(e) => {
+                warn!("Cover art check failed for {} (not cached): {}", key, e);
+            }
         }
     }
 }
 
+fn best_poster_for_lang<'a>(posters: &'a [TmdbImage], lang: &str) -> Option<&'a str> {
+    let mut best: Option<&TmdbImage> = None;
+    for p in posters.iter().filter(|p| p.iso_639_1.as_deref() == Some(lang)) {
+        let replace = match best {
+            None => true,
+            Some(curr) => {
+                p.vote_count > curr.vote_count
+                    || (p.vote_count == curr.vote_count && p.vote_average > curr.vote_average)
+            }
+        };
+        if replace {
+            best = Some(p);
+        }
+    }
+    best.map(|p| p.file_path.as_str())
+}
+
 fn cache_key(info: &MediaInfo) -> String {
     match info.media_type {
-        MediaType::Track => format!(
-            "mb:{}:{}",
-            info.album_artist
-                .as_deref()
-                .or(info.artist.as_deref())
-                .unwrap_or(""),
-            info.album.as_deref().unwrap_or("")
-        ),
-        MediaType::Episode => match &info.tmdb_id {
-            Some(id) => format!("tmdb:{}:s{}", id, info.season.unwrap_or(1)),
+        MediaType::Track => match &info.mbid {
+            Some(id) => format!("mbid:{}", id),
             None => format!(
-                "title:{}:s{}",
-                info.show_name.as_ref().unwrap_or(&info.title),
-                info.season.unwrap_or(1)
+                "mb:{}:{}",
+                info.album_artist
+                    .as_deref()
+                    .or(info.artist.as_deref())
+                    .unwrap_or(""),
+                info.album.as_deref().unwrap_or("")
+            ),
+        },
+        MediaType::Episode => match &info.tmdb_id {
+            Some(id) => format!("tmdb:tv:{}", id),
+            None => format!(
+                "title:{}",
+                info.show_name.as_ref().unwrap_or(&info.title)
             ),
         },
         MediaType::Movie => match &info.tmdb_id {
@@ -329,15 +355,24 @@ fn cache_key(info: &MediaInfo) -> String {
 }
 
 #[derive(Deserialize)]
+struct TmdbDetails {
+    original_language: Option<String>,
+    #[serde(default)]
+    images: TmdbImages,
+}
+#[derive(Deserialize, Default)]
 struct TmdbImages {
     #[serde(default)]
     posters: Vec<TmdbImage>,
-    #[serde(default)]
-    backdrops: Vec<TmdbImage>,
 }
 #[derive(Deserialize)]
 struct TmdbImage {
     file_path: String,
+    iso_639_1: Option<String>,
+    #[serde(default)]
+    vote_count: u32,
+    #[serde(default)]
+    vote_average: f64,
 }
 #[derive(Deserialize)]
 struct JikanResponse {
@@ -349,12 +384,12 @@ struct JikanAnime {
     mal_id: u64,
 }
 #[derive(Deserialize)]
-struct MbSearch {
-    #[serde(default)]
-    releases: Vec<MbRelease>,
+struct MbReleaseLookup {
+    #[serde(rename = "release-group")]
+    release_group: Option<MbReleaseGroup>,
 }
 #[derive(Deserialize)]
-struct MbRelease {
+struct MbReleaseGroup {
     id: String,
 }
 
@@ -370,21 +405,20 @@ mod tests {
         assert_eq!(cache_key(&info), "mb:Artist:Album");
     }
 
-    #[test]
-    fn cache_key_for_episode_prefers_tmdb_id_and_season() {
+        #[test]
+    fn cache_key_for_episode_prefers_tmdb_id() {
         let mut info = MediaInfo::test_stub(MediaType::Episode);
         info.tmdb_id = Some("42".into());
         info.season = Some(3);
-        assert_eq!(cache_key(&info), "tmdb:42:s3");
+        assert_eq!(cache_key(&info), "tmdb:tv:42");
     }
 
     #[test]
     fn cache_key_for_episode_falls_back_to_show_name() {
         let mut info = MediaInfo::test_stub(MediaType::Episode);
         info.show_name = Some("Some Show".into());
-        assert_eq!(cache_key(&info), "title:Some Show:s1");
+        assert_eq!(cache_key(&info), "title:Some Show");
     }
-
     #[test]
     fn cache_key_for_movie_falls_back_to_title_and_year() {
         let mut info = MediaInfo::test_stub(MediaType::Movie);
