@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::time::Instant;
 
-use crate::config::Config;
+use crate::config::{Config, StatusDisplay};
 use crate::media::{MediaInfo, MediaType, PlaybackState, SessionId};
 
 const DEFAULT_IMAGE: &str = "plex_logo";
@@ -16,7 +16,8 @@ pub struct Presence {
     pub progress_ms: u64,
     pub duration_ms: u64,
     pub show_timestamps: bool,
-    pub activity_type: ActivityType,
+        pub activity_type: ActivityType,
+    pub status_display: StatusDisplay,
     pub playback_state: PlaybackState,
     pub buttons: Vec<Button>,
 }
@@ -168,7 +169,8 @@ pub fn build_presence(info: &MediaInfo, config: &Config) -> Presence {
             ActivityType::Listening
         } else {
             ActivityType::Watching
-        },
+                },
+        status_display: tpl.display,
         playback_state: info.state,
         buttons,
     }
@@ -177,6 +179,7 @@ pub fn build_presence(info: &MediaInfo, config: &Config) -> Presence {
 fn format_template(template: &str, info: &MediaInfo) -> String {
     let mut result = String::with_capacity(template.len() + 32);
     let mut chars = template.chars().peekable();
+    let mut had_empty = false;
 
     while let Some(c) = chars.next() {
         if c == '{' && chars.peek() == Some(&'{') {
@@ -201,6 +204,10 @@ fn format_template(template: &str, info: &MediaInfo) -> String {
                 break;
             }
             match placeholder_value(&name, info) {
+                Some(value) if value.is_empty() => {
+                    had_empty = true;
+                    result.push('\0');
+                }
                 Some(value) => result.push_str(&value),
                 None => {
                     result.push('{');
@@ -212,7 +219,230 @@ fn format_template(template: &str, info: &MediaInfo) -> String {
             result.push(c);
         }
     }
-    result
+
+    if had_empty {
+        clean_empty_placeholders(&result)
+    } else {
+        result
+    }
+}
+
+fn is_sep(c: char) -> bool {
+    matches!(c, '-' | '–' | '—' | '·' | '•' | '|' | ':' | ',' | '/')
+}
+
+fn clean_empty_placeholders(input: &str) -> String {
+    let mut chars: Vec<char> = input.chars().collect();
+
+    loop {
+        let before = chars.clone();
+
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '\0' {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j] == ' ' {
+                    j += 1;
+                }
+                if j < chars.len() && is_sep(chars[j]) {
+                    j += 1;
+                    while j < chars.len() && chars[j] == ' ' {
+                        j += 1;
+                    }
+                }
+                if j < chars.len() && chars[j] == '\0' {
+                    chars.drain(i + 1..=j);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        let mut i = 0;
+        while i < chars.len() {
+            let close = match chars[i] {
+                '(' => Some(')'),
+                '[' => Some(']'),
+                _ => None,
+            };
+            if let Some(close) = close {
+                let mut j = i + 1;
+                let mut saw_sentinel = false;
+                while j < chars.len() && (chars[j] == ' ' || chars[j] == '\0' || is_sep(chars[j]))
+                {
+                    if chars[j] == '\0' {
+                        saw_sentinel = true;
+                    }
+                    j += 1;
+                }
+                if saw_sentinel && j < chars.len() && chars[j] == close {
+                    chars.splice(i..=j, std::iter::once('\0'));
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '\0' {
+                let mut left = i;
+                while left > 0 && chars[left - 1] == ' ' {
+                    left -= 1;
+                }
+                let at_open = left == 0 || matches!(chars[left - 1], '(' | '[');
+
+                let mut right = i + 1;
+                while right < chars.len() && chars[right] == ' ' {
+                    right += 1;
+                }
+                let at_close = right == chars.len() || matches!(chars[right], ')' | ']');
+
+                if at_open && !at_close {
+                    let mut end = right;
+                    if end < chars.len() && is_sep(chars[end]) {
+                        end += 1;
+                        while end < chars.len() && chars[end] == ' ' {
+                            end += 1;
+                        }
+                    }
+                    chars.drain(left..end);
+                    continue;
+                } else if at_close && !at_open {
+                    let mut start = left;
+                    if start > 0 && is_sep(chars[start - 1]) {
+                        start -= 1;
+                        while start > 0 && chars[start - 1] == ' ' {
+                            start -= 1;
+                        }
+                    }
+                    chars.drain(start..right);
+                    continue;
+                } else if !at_open && !at_close {
+                    let has_left_sep = left > 0 && is_sep(chars[left - 1]);
+                    let has_right_sep = right < chars.len() && is_sep(chars[right]);
+                    if has_left_sep && has_right_sep {
+                        let mut start = left - 1;
+                        while start > 0 && chars[start - 1] == ' ' {
+                            start -= 1;
+                        }
+                        if start > 0 {
+                            chars.splice(start..right, std::iter::once(' '));
+                        } else {
+                            chars.drain(start..right);
+                        }
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        if chars == before {
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity(chars.len());
+    let mut prev_space = false;
+    for c in chars {
+        if c == '\0' {
+            continue;
+        }
+        if c == ' ' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn format_resolution(res: &str) -> String {
+    match res.to_ascii_lowercase().as_str() {
+        "4k" => "4K".into(),
+        "sd" => "SD".into(),
+        s if s.chars().all(|c| c.is_ascii_digit()) => format!("{s}p"),
+        _ => res.to_ascii_uppercase(),
+    }
+}
+
+fn format_video_codec(codec: &str) -> String {
+    match codec.to_ascii_lowercase().as_str() {
+        "h264" | "avc" => "H.264".into(),
+        "hevc" | "h265" => "HEVC".into(),
+        "av1" => "AV1".into(),
+        "mpeg4" => "MPEG-4".into(),
+        "mpeg2video" => "MPEG-2".into(),
+        "vc1" => "VC-1".into(),
+        "vp9" => "VP9".into(),
+        _ => codec.to_ascii_uppercase(),
+    }
+}
+
+fn format_audio_codec(codec: &str) -> String {
+    match codec.to_ascii_lowercase().as_str() {
+        "eac3" => "EAC3".into(),
+        "ac3" => "AC3".into(),
+        "truehd" => "TrueHD".into(),
+        "dca" | "dts" => "DTS".into(),
+        "dca-ma" => "DTS-HD MA".into(),
+        "flac" => "FLAC".into(),
+        "alac" => "ALAC".into(),
+        "aac" => "AAC".into(),
+        "mp3" => "MP3".into(),
+        "opus" => "Opus".into(),
+        "vorbis" => "Vorbis".into(),
+        "pcm" => "PCM".into(),
+        _ => codec.to_ascii_uppercase(),
+    }
+}
+
+fn format_audio_channels(ch: u32) -> String {
+    match ch {
+        1 => "1.0".into(),
+        2 => "2.0".into(),
+        3 => "2.1".into(),
+        6 => "5.1".into(),
+        7 => "6.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n}.0"),
+    }
+}
+
+fn format_bitrate(kbps: u32) -> String {
+    if kbps >= 1000 {
+        format!("{:.1} Mbps", kbps as f64 / 1000.0)
+    } else if kbps > 0 {
+        format!("{kbps} kbps")
+    } else {
+        String::new()
+    }
+}
+
+fn format_duration(ms: u64, media_type: MediaType) -> String {
+    let total_secs = ms / 1000;
+    if total_secs == 0 {
+        return String::new();
+    }
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if media_type == MediaType::Track {
+        if hours > 0 {
+            format!("{hours}:{mins:02}:{secs:02}")
+        } else {
+            format!("{mins}:{secs:02}")
+        }
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
 }
 
 /// `None` means "not a placeholder we know"; a known placeholder with no
@@ -227,10 +457,50 @@ fn placeholder_value(name: &str, info: &MediaInfo) -> Option<String> {
         },
         "season" => info.season.map(|s| s.to_string()).unwrap_or_default(),
         "episode" => info.episode.map(|e| e.to_string()).unwrap_or_default(),
+        "track" => if info.media_type == MediaType::Track {
+            info.episode.map(|t| t.to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        },
+        "disc" => if info.media_type == MediaType::Track {
+            info.season.map(|d| d.to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        },
         "year" => info.year.map(|y| y.to_string()).unwrap_or_default(),
         "genres" => info.genres.join(", "),
+        "genre" => info.genres.first().cloned().unwrap_or_default(),
         "artist" => info.artist.clone().unwrap_or_default(),
+        "album_artist" => info.album_artist.clone().unwrap_or_default(),
         "album" => info.album.clone().unwrap_or_default(),
+        "director" => info.director.clone().unwrap_or_default(),
+        "studio" => info.studio.clone().unwrap_or_default(),
+        "rating" => info.rating.map(|r| format!("{r:.1}")).unwrap_or_default(),
+        "content_rating" => info.content_rating.clone().unwrap_or_default(),
+        "resolution" => info
+            .resolution
+            .as_deref()
+            .map(format_resolution)
+            .unwrap_or_default(),
+        "video_codec" => info
+            .video_codec
+            .as_deref()
+            .map(format_video_codec)
+            .unwrap_or_default(),
+        "audio_codec" => info
+            .audio_codec
+            .as_deref()
+            .map(format_audio_codec)
+            .unwrap_or_default(),
+        "audio_channels" => info
+            .audio_channels
+            .map(format_audio_channels)
+            .unwrap_or_default(),
+        "bitrate" => info.bitrate.map(format_bitrate).unwrap_or_default(),
+        "duration" => format_duration(info.duration_ms, info.media_type),
+        "player" => info.player.clone().unwrap_or_default(),
+        "device" => info.device.clone().unwrap_or_default(),
+        "platform" => info.platform.clone().unwrap_or_default(),
         _ => return None,
     };
     Some(value)
@@ -268,14 +538,15 @@ mod tests {
         assert_eq!(format_template("{se}", &info), "S01E02");
     }
 
-    #[test]
+        #[test]
     fn missing_values_render_empty() {
         let info = MediaInfo::test_stub(MediaType::Movie);
         assert_eq!(
             format_template("{show}{season}{episode}{year}{se}", &info),
             ""
         );
-        assert_eq!(format_template("{artist} - {album}", &info), " - ");
+        assert_eq!(format_template("{artist} - {album}", &info), "");
+        assert_eq!(format_template("{title} ({year})", &info), "Title");
     }
 
     #[test]
