@@ -65,11 +65,13 @@ pub struct MediaInfo {
     pub state: PlaybackState,
     pub imdb_id: Option<String>,
     pub tmdb_id: Option<String>,
-    pub mal_id: Option<String>,
+        pub mal_id: Option<String>,
+    pub mbid: Option<String>,
     pub art_url: Option<String>,
     pub rating_key: Option<String>,
     // Plex library keys for follow-up metadata requests
     pub grandparent_key: Option<String>,
+    pub parent_key: Option<String>,
     pub key: Option<String>,
 }
 
@@ -92,10 +94,12 @@ impl MediaInfo {
             state: PlaybackState::Playing,
             imdb_id: None,
             tmdb_id: None,
-            mal_id: None,
+                        mal_id: None,
+            mbid: None,
             art_url: None,
             rating_key: None,
             grandparent_key: None,
+            parent_key: None,
             key: None,
         }
     }
