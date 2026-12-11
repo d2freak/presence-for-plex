@@ -833,3 +833,55 @@ mod tests {
             "title": "Album",
             "type": "album",
             "Style": [{"tag": "Post-Punk"}, {"tag": "Synthpop"}]
+        }"#,
+        )
+        .unwrap();
+        let styles: Vec<String> = meta.styles.into_iter().map(|s| s.tag).collect();
+        assert_eq!(styles, vec!["Post-Punk", "Synthpop"]);
+    }
+
+    #[test]
+    fn parse_metadata_rejects_unknown_types() {
+        let meta: ItemMetadata =
+            serde_json::from_str(r#"{"title": "Photo", "type": "photo"}"#).unwrap();
+        assert!(PlexServer::parse_metadata(meta, "1", PlaybackState::Playing, 0).is_none());
+    }
+
+    #[test]
+    fn sse_notification_parses_plex_payload() {
+        let notif: SseNotification = serde_json::from_str(
+            r#"{
+            "PlaySessionStateNotification": {
+                "state": "playing",
+                "ratingKey": "123",
+                "viewOffset": 60000,
+                "sessionKey": "7"
+            }
+        }"#,
+        )
+        .unwrap();
+        let playing = notif.play_session_state.unwrap();
+        assert_eq!(playing.state, "playing");
+        assert_eq!(playing.rating_key, "123");
+        assert_eq!(playing.view_offset, Some(60000));
+        assert_eq!(playing.session_key.as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn sse_notification_accepts_numeric_or_missing_session_key() {
+        let notif: SseNotification = serde_json::from_str(
+            r#"{"PlaySessionStateNotification": {"state": "playing", "ratingKey": "1", "sessionKey": 7}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            notif.play_session_state.unwrap().session_key.as_deref(),
+            Some("7")
+        );
+
+        let notif: SseNotification = serde_json::from_str(
+            r#"{"PlaySessionStateNotification": {"state": "playing", "ratingKey": "1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(notif.play_session_state.unwrap().session_key, None);
+    }
+}
