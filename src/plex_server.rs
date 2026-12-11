@@ -543,3 +543,293 @@ struct SseNotification {
 fn is_live_tv(live: bool, key: Option<&str>, media: &[MediaEntry]) -> bool {
     live || key.is_some_and(|k| k.starts_with("/livetv") || k.contains("epg"))
         || media
+            .iter()
+            .any(|m| m.protocol.as_deref() == Some("livetv"))
+}
+
+fn de_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum V {
+        B(bool),
+        N(i64),
+        S(String),
+    }
+    Ok(match Option::<V>::deserialize(d)? {
+        Some(V::B(b)) => b,
+        Some(V::N(n)) => n != 0,
+        Some(V::S(s)) => s == "1" || s.eq_ignore_ascii_case("true"),
+        None => false,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaEntry {
+    protocol: Option<String>,
+    video_resolution: Option<String>,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+    audio_channels: Option<u32>,
+    bitrate: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct PlaySessionState {
+    state: String,
+    #[serde(rename = "ratingKey")]
+    rating_key: String,
+    key: Option<String>,
+    #[serde(rename = "viewOffset")]
+    view_offset: Option<u64>,
+    #[serde(
+        rename = "sessionKey",
+        default,
+        deserialize_with = "de_opt_string_or_num"
+    )]
+    session_key: Option<String>,
+}
+
+/// Plex is inconsistent about whether sessionKey is a JSON string or number.
+fn de_opt_string_or_num<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum V {
+        S(String),
+        N(u64),
+    }
+    Ok(Option::<V>::deserialize(d)?.map(|v| match v {
+        V::S(s) => s,
+        V::N(n) => n.to_string(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Response<T> {
+    media_container: Container<T>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Container<T> {
+    // plain #[serde(default)] would add a `T: Default` bound
+    #[serde(default = "Vec::new")]
+    metadata: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct SessionMetadata {
+    #[serde(rename = "User")]
+    user: Option<UserInfo>,
+    #[serde(rename = "Player")]
+    player: Option<PlayerInfo>,
+    #[serde(rename = "ratingKey")]
+    rating_key: Option<String>,
+    #[serde(
+        rename = "sessionKey",
+        default,
+        deserialize_with = "de_opt_string_or_num"
+    )]
+    session_key: Option<String>,
+    #[serde(default, deserialize_with = "de_bool")]
+    live: bool,
+    key: Option<String>,
+    #[serde(rename = "Media", default)]
+    media: Vec<MediaEntry>,
+}
+
+#[derive(Deserialize, Clone)]
+struct PlayerInfo {
+    product: Option<String>,
+    title: Option<String>,
+    platform: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UserInfo {
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct GuidTag {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct GenreTag {
+    tag: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemMetadata {
+    title: String,
+    #[serde(rename = "type")]
+    media_type: String,
+    duration: Option<u64>,
+    year: Option<u32>,
+    original_title: Option<String>,
+    grandparent_title: Option<String>,
+    parent_index: Option<u32>,
+    index: Option<u32>,
+    parent_title: Option<String>,
+    #[serde(rename = "Guid", default)]
+    guids: Vec<GuidTag>,
+    #[serde(rename = "Genre", default)]
+    genres: Vec<GenreTag>,
+    #[serde(rename = "Style", default)]
+    styles: Vec<GenreTag>,
+    #[serde(rename = "Media", default)]
+    media: Vec<MediaEntry>,
+    #[serde(default, deserialize_with = "de_bool")]
+    live: bool,
+    grandparent_key: Option<String>,
+    parent_key: Option<String>,
+    key: Option<String>,
+    slug: Option<String>,
+    grandparent_slug: Option<String>,
+    #[serde(rename = "Director", default)]
+    directors: Vec<GenreTag>,
+    studio: Option<String>,
+    content_rating: Option<String>,
+    rating: Option<f64>,
+    audience_rating: Option<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn playing_info(rating_key: &str, offset: u64) -> MediaInfo {
+        let mut info = MediaInfo::test_stub(MediaType::Movie);
+        info.rating_key = Some(rating_key.to_string());
+        info.view_offset_ms = offset;
+        info
+    }
+
+    fn tracked(rating_key: &str, offset: u64, state: PlaybackState) -> TrackedSession {
+        let mut info = playing_info(rating_key, offset);
+        info.state = state;
+        TrackedSession {
+            info,
+            last_update: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn session_detects_duplicate_progress_updates() {
+        let t = tracked("1", 1000, PlaybackState::Playing);
+        // Same state with offset within the seek threshold is a duplicate
+        assert!(t.is_duplicate(PlaybackState::Playing, 1000));
+        assert!(t.is_duplicate(PlaybackState::Playing, 20_000));
+    }
+
+    #[test]
+    fn session_treats_seek_as_new_update() {
+        let t = tracked("1", 1000, PlaybackState::Playing);
+        assert!(!t.is_duplicate(PlaybackState::Playing, 1000 + SEEK_THRESHOLD_MS + 1));
+    }
+
+    #[test]
+    fn session_treats_state_change_as_new_update() {
+        let t = tracked("1", 1000, PlaybackState::Playing);
+        assert!(!t.is_duplicate(PlaybackState::Paused, 1000));
+    }
+
+    #[test]
+    fn paused_session_does_not_drift() {
+        // While paused the expected offset is frozen: identical repeats stay
+        // duplicates no matter how much wall-clock time passes.
+        let mut t = tracked("1", 1000, PlaybackState::Paused);
+        t.last_update = Instant::now() - Duration::from_secs(120);
+        assert!(t.is_duplicate(PlaybackState::Paused, 1000));
+    }
+
+    #[test]
+    fn session_update_applies_state_and_offset() {
+        let mut t = tracked("1", 1000, PlaybackState::Playing);
+        t.update(PlaybackState::Paused, 5000);
+        assert_eq!(t.info.state, PlaybackState::Paused);
+        assert_eq!(t.info.view_offset_ms, 5000);
+    }
+
+    #[test]
+    fn tracker_tracks_sessions_independently() {
+        let mut tracker = PlaybackTracker::default();
+        tracker
+            .sessions
+            .insert("s1".into(), tracked("1", 0, PlaybackState::Playing));
+        tracker
+            .sessions
+            .insert("s2".into(), tracked("2", 0, PlaybackState::Paused));
+        assert!(tracker.sessions.remove("s3").is_none());
+        assert!(tracker.sessions.remove("s1").is_some());
+        assert!(tracker.sessions.contains_key("s2"));
+    }
+
+    #[test]
+    fn parse_metadata_maps_episode_fields() {
+        let meta: ItemMetadata = serde_json::from_str(
+            r#"{
+            "title": "The One Where It Works",
+            "type": "episode",
+            "duration": 1320000,
+            "year": 1994,
+            "grandparentTitle": "Friends",
+            "parentIndex": 1,
+            "index": 2,
+            "parentTitle": "Season 1",
+            "Guid": [{"id": "imdb://tt0583459"}, {"id": "tmdb://123"}],
+            "Genre": [{"tag": "Comedy"}],
+            "grandparentKey": "/library/metadata/100"
+        }"#,
+        )
+        .unwrap();
+
+        let info = PlexServer::parse_metadata(meta, "42", PlaybackState::Playing, 5000).unwrap();
+        assert_eq!(info.media_type, MediaType::Episode);
+        assert_eq!(info.title, "The One Where It Works");
+        assert_eq!(info.show_name.as_deref(), Some("Friends"));
+        assert_eq!(info.season, Some(1));
+        assert_eq!(info.episode, Some(2));
+        assert_eq!(info.imdb_id.as_deref(), Some("tt0583459"));
+        assert_eq!(info.tmdb_id.as_deref(), Some("123"));
+        assert_eq!(info.genres, vec!["Comedy".to_string()]);
+        assert_eq!(info.duration_ms, 1320000);
+        assert_eq!(info.view_offset_ms, 5000);
+        assert_eq!(info.rating_key.as_deref(), Some("42"));
+        assert_eq!(
+            info.grandparent_key.as_deref(),
+            Some("/library/metadata/100")
+        );
+    }
+
+    #[test]
+    fn parse_metadata_maps_track_fields() {
+        let meta: ItemMetadata = serde_json::from_str(
+            r#"{
+            "title": "Song",
+            "type": "track",
+            "grandparentTitle": "Artist",
+            "parentTitle": "Album",
+            "Genre": [{"tag": "Pop/Rock"}]
+        }"#,
+        )
+        .unwrap();
+
+        let info = PlexServer::parse_metadata(meta, "7", PlaybackState::Paused, 0).unwrap();
+        assert_eq!(info.media_type, MediaType::Track);
+        assert_eq!(info.artist.as_deref(), Some("Artist"));
+        assert_eq!(info.album.as_deref(), Some("Album"));
+        assert_eq!(info.duration_ms, 0);
+        assert!(info.genres.is_empty());
+    }
+
+    #[test]
+    fn item_metadata_parses_album_styles() {
+        let meta: ItemMetadata = serde_json::from_str(
+            r#"{
+            "title": "Album",
+            "type": "album",
+            "Style": [{"tag": "Post-Punk"}, {"tag": "Synthpop"}]
