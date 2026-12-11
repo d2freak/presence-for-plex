@@ -3,7 +3,7 @@ use log::{debug, error, info, warn};
 use serde_json::json;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::StatusDisplay;
 use crate::media::PlaybackState;
@@ -11,6 +11,8 @@ use crate::presence::{ActivityType, Presence};
 
 // Timestamps this far out render as a frozen clock in Discord
 const PAUSED_OFFSET: i64 = 9999 * 3600;
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_FIELD_BYTES: usize = 128;
 
 // Opcodes in Discord's IPC framing
 const OP_FRAME: u32 = 1;
@@ -20,6 +22,12 @@ enum Command {
     Update(Presence),
     Clear,
     Shutdown(tokio::sync::oneshot::Sender<()>),
+}
+
+enum SendResult {
+    Sent,
+    RetryLater,
+    Failed,
 }
 
 /// The IPC client is synchronous and timeout-free, so it lives on a dedicated
@@ -72,6 +80,12 @@ impl Connection {
         }
     }
 
+    fn reset_client(&mut self) {
+        let id = self.client.get_client_id().to_string();
+        self.client = DiscordIpcClient::new(&id);
+        self.connected = false;
+    }
+
     fn ensure_connected(&mut self) -> bool {
         if self.connected {
             return true;
@@ -83,6 +97,7 @@ impl Connection {
                 self.retrying_quietly = false;
             }
             Err(e) => {
+                self.reset_client();
                 if self.retrying_quietly {
                     debug!("Discord connect failed: {}", e);
                 } else {
@@ -97,31 +112,90 @@ impl Connection {
     fn disconnect(&mut self) {
         if self.connected {
             let _ = self.client.close();
-            self.connected = false;
+            self.reset_client();
         }
     }
+
+    fn send_presence(&mut self, p: &Presence) -> SendResult {
+        let was_connected = self.connected;
+        if !self.ensure_connected() {
+            return SendResult::RetryLater;
+        }
+        match self.client.set_activity(build_activity(p, unix_now())) {
+            Ok(_) => SendResult::Sent,
+            Err(e) if was_connected => {
+                warn!("Presence update failed ({}), reconnecting...", e);
+                self.disconnect();
+                if !self.ensure_connected() {
+                    return SendResult::RetryLater;
+                }
+                match self.client.set_activity(build_activity(p, unix_now())) {
+                    Ok(_) => SendResult::Sent,
+                    Err(e) => {
+                        error!("Presence update failed after reconnect: {}", e);
+                        self.disconnect();
+                        SendResult::Failed
+                    }
+                }
+            }
+            Err(e) => {
+                error!("Presence update failed: {}", e);
+                self.disconnect();
+                SendResult::Failed
+            }
+        }
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn actor(client_id: &str, rx: &mpsc::Receiver<Command>) {
     let mut conn = Connection::new(client_id);
     conn.ensure_connected();
+    let mut pending: Option<(Presence, Instant)> = None;
 
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            Command::Update(p) => {
-                if !conn.ensure_connected() {
+    loop {
+        let cmd = match &pending {
+            Some(_) => match rx.recv_timeout(RECONNECT_INTERVAL) {
+                Ok(cmd) => cmd,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some((mut p, received_at)) = pending.take() {
+                        if p.playback_state == PlaybackState::Playing {
+                            let elapsed = received_at.elapsed().as_millis() as u64;
+                            p.progress_ms = p.progress_ms.saturating_add(elapsed);
+                            if p.duration_ms > 0 {
+                                p.progress_ms = p.progress_ms.min(p.duration_ms);
+                            }
+                        }
+                        if matches!(conn.send_presence(&p), SendResult::RetryLater) {
+                            pending = Some((p, Instant::now()));
+                        }
+                    }
                     continue;
                 }
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                if let Err(e) = conn.client.set_activity(build_activity(&p, now)) {
-                    error!("Presence update failed: {}", e);
-                    conn.disconnect();
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            },
+        };
+
+        match cmd {
+            Command::Update(p) => {
+                if matches!(conn.send_presence(&p), SendResult::RetryLater) {
+                    pending = Some((p, Instant::now()));
+                } else {
+                    pending = None;
                 }
             }
             Command::Clear => {
+                pending = None;
                 if conn.connected && conn.client.clear_activity().is_err() {
                     conn.disconnect();
                 }
@@ -161,8 +235,23 @@ fn secs(ms: u64) -> i64 {
     (ms / 1000) as i64
 }
 
+fn fit_discord(s: &str) -> Option<&str> {
+    if s.chars().count() < 2 {
+        return None;
+    }
+    if s.len() <= MAX_FIELD_BYTES {
+        return Some(s);
+    }
+    let mut end = MAX_FIELD_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let sliced = &s[..end];
+    (sliced.chars().count() >= 2).then_some(sliced)
+}
+
 fn build_activity(p: &Presence, now: i64) -> activity::Activity<'_> {
-        let display = match p.status_display {
+    let display = match p.status_display {
         StatusDisplay::Name => activity::StatusDisplayType::Name,
         StatusDisplay::State => activity::StatusDisplayType::State,
         StatusDisplay::Details => activity::StatusDisplayType::Details,
@@ -176,12 +265,12 @@ fn build_activity(p: &Presence, now: i64) -> activity::Activity<'_> {
         .activity_type(activity_type)
         .status_display_type(display);
 
-    // Discord rejects strings under 2 chars
-    if p.details.chars().count() >= 2 {
-        b = b.details(&p.details);
+    // Discord rejects strings under 2 chars or over 128 bytes
+    if let Some(details) = fit_discord(&p.details) {
+        b = b.details(details);
     }
-    if p.state.chars().count() >= 2 {
-        b = b.state(&p.state);
+    if let Some(state) = fit_discord(&p.state) {
+        b = b.state(state);
     }
 
     if p.show_timestamps {
@@ -203,13 +292,23 @@ fn build_activity(p: &Presence, now: i64) -> activity::Activity<'_> {
         };
     }
 
-    let mut assets = activity::Assets::new()
-        .large_image(&p.large_image)
-        .large_text(&p.large_image_text);
+    let mut assets = activity::Assets::new();
+    let mut has_assets = false;
+    if !p.large_image.is_empty() {
+        assets = assets.large_image(&p.large_image);
+        has_assets = true;
+    }
+    if let Some(text) = fit_discord(&p.large_image_text) {
+        assets = assets.large_text(text);
+        has_assets = true;
+    }
     if p.playback_state == PlaybackState::Paused {
         assets = assets.small_image("paused").small_text("Paused");
+        has_assets = true;
     }
-    b = b.assets(assets);
+    if has_assets {
+        b = b.assets(assets);
+    }
 
     if !p.buttons.is_empty() {
         b = b.buttons(
@@ -238,7 +337,7 @@ mod tests {
             progress_ms: 90_000,
             duration_ms: 600_000,
             show_timestamps: true,
-                        activity_type: ActivityType::Watching,
+            activity_type: ActivityType::Watching,
             status_display: StatusDisplay::Details,
             playback_state: PlaybackState::Playing,
             buttons: Vec::new(),
@@ -278,9 +377,21 @@ mod tests {
         let mut p = presence();
         p.details = "X".into();
         p.state = "".into();
+        p.large_image_text = "".into();
         let v = to_json(&p, 0);
         assert!(v.get("details").is_none());
         assert!(v.get("state").is_none());
+        assert!(v["assets"].get("large_text").is_none());
+    }
+
+    #[test]
+    fn long_fields_are_truncated_to_discord_limit() {
+        let mut p = presence();
+        p.details = "ÅÄÖ · ".repeat(30);
+        let v = to_json(&p, 0);
+        let details = v["details"].as_str().unwrap();
+        assert!(details.len() <= MAX_FIELD_BYTES);
+        assert!(details.chars().count() >= 2);
     }
 
     #[test]
@@ -297,7 +408,7 @@ mod tests {
         assert_eq!(v["buttons"][0]["label"], "B1");
     }
 
-        #[test]
+    #[test]
     fn listening_uses_listening_type_and_configured_display() {
         let mut p = presence();
         p.activity_type = ActivityType::Listening;
