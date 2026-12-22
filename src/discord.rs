@@ -12,6 +12,7 @@ use crate::presence::{ActivityType, Presence};
 // Timestamps this far out render as a frozen clock in Discord
 const PAUSED_OFFSET: i64 = 9999 * 3600;
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
+const PAUSED_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_FIELD_BYTES: usize = 128;
 
 // Opcodes in Discord's IPC framing
@@ -154,16 +155,42 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+fn next_timeout(
+    has_pending: bool,
+    paused_since: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
+    let retry_wait = has_pending.then_some(RECONNECT_INTERVAL);
+    let pause_wait = paused_since
+        .map(|since| PAUSED_TIMEOUT.saturating_sub(now.saturating_duration_since(since)));
+    match (retry_wait, pause_wait) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 fn actor(client_id: &str, rx: &mpsc::Receiver<Command>) {
     let mut conn = Connection::new(client_id);
     conn.ensure_connected();
     let mut pending: Option<(Presence, Instant)> = None;
+    let mut paused_since: Option<Instant> = None;
 
     loop {
-        let cmd = match &pending {
-            Some(_) => match rx.recv_timeout(RECONNECT_INTERVAL) {
+        let cmd = match next_timeout(pending.is_some(), paused_since, Instant::now()) {
+            Some(dur) => match rx.recv_timeout(dur) {
                 Ok(cmd) => cmd,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if paused_since.is_some_and(|s| s.elapsed() >= PAUSED_TIMEOUT) {
+                        info!("Clearing presence after extended pause");
+                        paused_since = None;
+                        pending = None;
+                        if conn.connected && conn.client.clear_activity().is_err() {
+                            conn.disconnect();
+                        }
+                        continue;
+                    }
                     if let Some((mut p, received_at)) = pending.take() {
                         if p.playback_state == PlaybackState::Playing {
                             let elapsed = received_at.elapsed().as_millis() as u64;
@@ -188,14 +215,28 @@ fn actor(client_id: &str, rx: &mpsc::Receiver<Command>) {
 
         match cmd {
             Command::Update(p) => {
-                if matches!(conn.send_presence(&p), SendResult::RetryLater) {
-                    pending = Some((p, Instant::now()));
-                } else {
-                    pending = None;
+                let is_paused = matches!(
+                    p.playback_state,
+                    PlaybackState::Paused | PlaybackState::Buffering
+                );
+                match conn.send_presence(&p) {
+                    SendResult::Sent => {
+                        pending = None;
+                        paused_since = is_paused.then(Instant::now);
+                    }
+                    SendResult::RetryLater => {
+                        pending = Some((p, Instant::now()));
+                        paused_since = is_paused.then(Instant::now);
+                    }
+                    SendResult::Failed => {
+                        pending = None;
+                        paused_since = None;
+                    }
                 }
             }
             Command::Clear => {
                 pending = None;
+                paused_since = None;
                 if conn.connected && conn.client.clear_activity().is_err() {
                     conn.disconnect();
                 }
@@ -419,5 +460,14 @@ mod tests {
         let v = to_json(&presence(), 0);
         assert_eq!(v["type"], 3);
         assert_eq!(v["status_display_type"], 2);
+    }
+
+    #[test]
+    fn next_timeout_picks_earliest_deadline() {
+        let now = Instant::now();
+        assert_eq!(next_timeout(false, None, now), None);
+        assert_eq!(next_timeout(true, None, now), Some(RECONNECT_INTERVAL));
+        assert_eq!(next_timeout(false, Some(now), now), Some(PAUSED_TIMEOUT));
+        assert_eq!(next_timeout(true, Some(now), now), Some(RECONNECT_INTERVAL));
     }
 }
