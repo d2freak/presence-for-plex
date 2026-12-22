@@ -20,6 +20,8 @@ const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_READ_TIMEOUT: Duration = Duration::from_secs(90);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const SEEK_THRESHOLD_MS: u64 = 30_000;
+const STALE_CHECK_INTERVAL: Duration = Duration::from_secs(90);
+const PAST_END_GRACE_MS: u64 = 90_000;
 
 pub struct PlexServer {
     name: String,
@@ -28,6 +30,11 @@ pub struct PlexServer {
     username: Option<String>,
     client_id: String,
     client: Client,
+}
+
+enum ActiveSessions {
+    List(Vec<SessionMetadata>),
+    Forbidden,
 }
 
 /// Sessions this connection has admitted, keyed by Plex sessionKey
@@ -40,9 +47,23 @@ struct PlaybackTracker {
 struct TrackedSession {
     info: MediaInfo,
     last_update: Instant,
+    last_checked: Instant,
 }
 
 impl TrackedSession {
+    fn new(info: MediaInfo) -> Self {
+        let now = Instant::now();
+        Self {
+            info,
+            last_update: now,
+            last_checked: now,
+        }
+    }
+
+    fn touch(&mut self) {
+        self.last_checked = Instant::now();
+    }
+
     fn is_duplicate(&self, state: PlaybackState, offset: u64) -> bool {
         if self.info.state != state {
             return false;
@@ -59,10 +80,22 @@ impl TrackedSession {
         expected.abs_diff(offset) <= SEEK_THRESHOLD_MS
     }
 
+    fn is_past_end(&self) -> bool {
+        self.info.state == PlaybackState::Playing
+            && self.info.duration_ms > 0
+            && self
+                .info
+                .view_offset_ms
+                .saturating_add(self.last_update.elapsed().as_millis() as u64)
+                > self.info.duration_ms.saturating_add(PAST_END_GRACE_MS)
+    }
+
     fn update(&mut self, state: PlaybackState, offset: u64) {
+        let now = Instant::now();
         self.info.state = state;
         self.info.view_offset_ms = offset;
-        self.last_update = Instant::now();
+        self.last_update = now;
+        self.last_checked = now;
     }
 }
 
@@ -133,6 +166,15 @@ impl PlexServer {
         Ok(meta.media_container.metadata.into_iter().next())
     }
 
+    async fn fetch_active_sessions(&self, uri: &str) -> Result<ActiveSessions, NetError> {
+        let resp = self.get(format!("{}/status/sessions", uri)).send().await?;
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            return Ok(ActiveSessions::Forbidden);
+        }
+        let sessions: Response<SessionMetadata> = resp.error_for_status()?.json().await?;
+        Ok(ActiveSessions::List(sessions.media_container.metadata))
+    }
+
     async fn try_connection(
         &self,
         uri: &str,
@@ -163,9 +205,12 @@ impl PlexServer {
                 }
                 Ok(Some(SSE::Event(ev))) => {
                     self.handle_message(&ev.data, uri, tx, enricher, &mut tracker)
-                        .await
+                        .await;
+                    self.prune_stale_sessions(uri, &mut tracker, tx).await;
                 }
-                Ok(Some(SSE::Comment(_))) => {}
+                Ok(Some(SSE::Comment(_))) => {
+                    self.prune_stale_sessions(uri, &mut tracker, tx).await;
+                }
                 Ok(None) => {
                     info!("SSE stream ended: {}", uri);
                     break;
@@ -179,6 +224,71 @@ impl PlexServer {
 
         // Playback state is unknowable while disconnected
         self.drain_sessions(&mut tracker, tx);
+    }
+
+    async fn prune_stale_sessions(
+        &self,
+        uri: &str,
+        tracker: &mut PlaybackTracker,
+        tx: &mpsc::UnboundedSender<MediaUpdate>,
+    ) {
+        let stale_keys: Vec<String> = tracker
+            .sessions
+            .iter()
+            .filter(|(_, t)| t.last_checked.elapsed() >= STALE_CHECK_INTERVAL)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if stale_keys.is_empty() {
+            return;
+        }
+
+        let active = match self.fetch_active_sessions(uri).await {
+            Ok(active) => active,
+            Err(e) => {
+                debug!("Stale session check on {} failed: {}", uri, e);
+                for key in stale_keys {
+                    if let Some(t) = tracker.sessions.get_mut(&key) {
+                        t.touch();
+                    }
+                }
+                return;
+            }
+        };
+
+        for key in stale_keys {
+            let should_drop = {
+                let Some(t) = tracker.sessions.get_mut(&key) else {
+                    continue;
+                };
+                let still_active = match &active {
+                    ActiveSessions::List(sessions) => sessions.iter().any(|m| {
+                        let user_ok = self
+                            .username
+                            .as_ref()
+                            .is_none_or(|u| m.user.as_ref().map(|mu| &mu.title) == Some(u));
+                        user_ok
+                            && !is_live_tv(m.live, m.key.as_deref(), &m.media)
+                            && (m.session_key.as_deref() == Some(key.as_str())
+                                || (m.session_key.is_none()
+                                    && m.rating_key.as_deref() == t.info.rating_key.as_deref()))
+                    }),
+                    ActiveSessions::Forbidden => true,
+                };
+
+                if !still_active || t.is_past_end() {
+                    info!("Clearing stale session: {}", t.info.title);
+                    true
+                } else {
+                    t.touch();
+                    false
+                }
+            };
+
+            if should_drop {
+                tracker.sessions.remove(&key);
+                let _ = tx.send(MediaUpdate::Stopped(self.session_id(key)));
+            }
+        }
     }
 
     fn drain_sessions(
@@ -237,6 +347,7 @@ impl PlexServer {
         if let Some(t) = tracker.sessions.get_mut(&session_key)
             && t.info.rating_key.as_deref() == Some(playing.rating_key.as_str())
         {
+            t.touch();
             // A missing offset means "unchanged", not "back to the start"
             let offset = playing.view_offset.unwrap_or(t.info.view_offset_ms);
             if t.is_duplicate(state, offset) {
@@ -293,13 +404,9 @@ impl PlexServer {
         info!("Now playing: {} ({:?})", info.title, info.state);
         enricher.enrich(&mut info).await;
 
-        tracker.sessions.insert(
-            session_key.clone(),
-            TrackedSession {
-                info: info.clone(),
-                last_update: Instant::now(),
-            },
-        );
+        tracker
+            .sessions
+            .insert(session_key.clone(), TrackedSession::new(info.clone()));
         let _ = tx.send(MediaUpdate::Playing(
             self.session_id(session_key),
             Box::new(info),
@@ -317,18 +424,13 @@ impl PlexServer {
         };
 
         let result: Result<Option<Option<PlayerInfo>>, NetError> = async {
-            let resp = self.get(format!("{}/status/sessions", uri)).send().await?;
-
-            // 403 means shared user (not owner) - they only receive their own
-            // session notifications
-            if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            let ActiveSessions::List(sessions) = self.fetch_active_sessions(uri).await? else {
+                // 403 means shared user (not owner) - they only receive their own
+                // session notifications
                 return Ok(Some(None));
-            }
+            };
 
-            let sessions: Response<SessionMetadata> = resp.error_for_status()?.json().await?;
             let matches: Vec<&SessionMetadata> = sessions
-                .media_container
-                .metadata
                 .iter()
                 .filter(|m| {
                     m.rating_key.as_deref() == Some(rating_key)
@@ -711,10 +813,7 @@ mod tests {
     fn tracked(rating_key: &str, offset: u64, state: PlaybackState) -> TrackedSession {
         let mut info = playing_info(rating_key, offset);
         info.state = state;
-        TrackedSession {
-            info,
-            last_update: Instant::now(),
-        }
+        TrackedSession::new(info)
     }
 
     #[test]
@@ -744,6 +843,15 @@ mod tests {
         let mut t = tracked("1", 1000, PlaybackState::Paused);
         t.last_update = Instant::now() - Duration::from_secs(120);
         assert!(t.is_duplicate(PlaybackState::Paused, 1000));
+    }
+
+    #[test]
+    fn playing_session_detects_past_end() {
+        let mut t = tracked("1", 100_000, PlaybackState::Playing);
+        t.info.duration_ms = 200_000;
+        assert!(!t.is_past_end());
+        t.last_update = Instant::now() - Duration::from_secs(200);
+        assert!(t.is_past_end());
     }
 
     #[test]
